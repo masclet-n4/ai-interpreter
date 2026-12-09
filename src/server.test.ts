@@ -29,13 +29,53 @@ function post(path: string, body: unknown): Request {
 describe('interpreter API', () => {
   it('validates caller schemas before the OCR job starts', async () => {
     const response = await handleRequest(post('/validate-schema', {
-      schema: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
+      schema: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'], additionalProperties: false },
     }))
     expect(response.status).toBe(200)
     expect(await response.json()).toEqual({ valid: true })
 
     const invalid = await handleRequest(post('/validate-schema', { schema: { type: 'not-json-schema-type' } }))
     expect(invalid.status).toBe(400)
+
+    const notStrict = await handleRequest(post('/validate-schema', {
+      schema: { type: 'object', properties: { name: { type: 'string' }, age: { type: 'number' } }, required: ['name'], additionalProperties: false },
+    }))
+    expect(notStrict.status).toBe(400)
+    expect((await notStrict.json()).detail).toContain("faltan: age")
+  })
+
+  it('rejects a schema missing from required before calling OpenRouter (strict mode)', async () => {
+    process.env.RUSTFS_ENDPOINT = 'http://rustfs.local:9000'
+    process.env.OPENROUTER_API_KEY = 'test-key'
+    let fetchCount = 0
+    globalThis.fetch = (async () => { fetchCount++; return new Response('document') }) as typeof fetch
+
+    const response = await handleRequest(post('/interpret', {
+      text_url: 'http://rustfs.local:9000/ocr-results/doc.txt?signature=private',
+      schema: { type: 'object', properties: { name: { type: 'string' }, descripcion: { type: 'string' } }, required: ['name'], additionalProperties: false },
+    }))
+
+    expect(response.status).toBe(400)
+    expect((await response.json()).detail).toContain('descripcion')
+    expect(fetchCount).toBe(0)
+  })
+
+  it('allows disabling the strict-mode schema check for non-OpenAI providers', async () => {
+    process.env.RUSTFS_ENDPOINT = 'http://rustfs.local:9000'
+    process.env.OPENROUTER_API_KEY = 'test-key'
+    process.env.OPENROUTER_STRICT_SCHEMA_CHECK = 'false'
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      if (String(input).startsWith('http://rustfs.local:9000/')) return new Response('document')
+      return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ name: 'Ada' }) } }] })
+    }) as typeof fetch
+
+    const response = await handleRequest(post('/interpret', {
+      text_url: 'http://rustfs.local:9000/ocr-results/doc.txt?signature=private',
+      schema: { type: 'object', properties: { name: { type: 'string' }, descripcion: { type: 'string' } }, required: ['name'] },
+    }))
+    delete process.env.OPENROUTER_STRICT_SCHEMA_CHECK
+
+    expect(response.status).toBe(200)
   })
 
   it('downloads only from configured RustFS and validates OpenRouter output with AJV', async () => {
@@ -103,7 +143,7 @@ describe('interpreter API', () => {
     }) as typeof fetch
     const invalidOutput = await handleRequest(post('/interpret', {
       text_url: 'http://rustfs.local:9000/ocr-results/doc.txt?signature=private',
-      schema: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
+      schema: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'], additionalProperties: false },
     }))
     expect(invalidOutput.status).toBe(502)
     expect((await invalidOutput.json()).detail).toContain('no cumple el schema')
@@ -143,6 +183,38 @@ describe('interpreter API', () => {
       schema: { type: 'string' },
     }))
     expect(response.status).toBe(413)
+  })
+
+  it('classifies an invalid_json_schema provider error as schema_incompatible instead of a generic provider_error', async () => {
+    process.env.RUSTFS_ENDPOINT = 'http://rustfs.local:9000'
+    process.env.OPENROUTER_API_KEY = 'test-key'
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      if (String(input).startsWith('http://rustfs.local:9000/')) return new Response('document')
+      return Response.json(
+        {
+          error: {
+            message: 'Provider returned error',
+            code: 400,
+            metadata: {
+              raw: '{"error":{"message":"Invalid schema for response_format"}}',
+              provider_name: 'Azure',
+              provider_error_code: 'invalid_json_schema',
+            },
+          },
+        },
+        { status: 400 },
+      )
+    }) as typeof fetch
+
+    // additionalProperties: false ya no deja pasar este caso por la validación previa,
+    // así que forzamos el fallo con un schema boolean (true = acepta todo, sin validación estricta).
+    const response = await handleRequest(post('/interpret', {
+      text_url: 'http://rustfs.local:9000/ocr-results/doc.txt?signature=private',
+      schema: true,
+    }))
+
+    expect(response.status).toBe(400)
+    expect((await response.json()).detail).toContain('schema_incompatible')
   })
 
   it('classifies "no endpoints found" errors as a retryable 503 instead of a generic 502', async () => {

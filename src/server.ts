@@ -65,6 +65,22 @@ type OpenRouterErrorClass = { status: number; code: string }
 function classifyOpenRouterError(httpStatus: number, payload: OpenRouterPayload | null): OpenRouterErrorClass {
   const message = typeof payload?.error?.message === 'string' ? payload.error.message.toLowerCase() : ''
   const code = payload?.error?.code
+  const metadata = payload?.error?.metadata && typeof payload.error.metadata === 'object' && !Array.isArray(payload.error.metadata)
+    ? payload.error.metadata as Record<string, unknown>
+    : undefined
+  // El mensaje de nivel superior suele ser genérico ("Provider returned error"); el detalle real
+  // (p.ej. schema inválido para modo estricto) suele venir en error.metadata.provider_error_code/raw.
+  const providerErrorCode = typeof metadata?.provider_error_code === 'string' ? metadata.provider_error_code : ''
+  const rawMessage = (() => {
+    const raw = metadata?.raw
+    if (typeof raw === 'string') return raw.toLowerCase()
+    if (raw && typeof raw === 'object') {
+      const rawError = (raw as Record<string, unknown>).error
+      const rawErrorMessage = rawError && typeof rawError === 'object' ? (rawError as Record<string, unknown>).message : undefined
+      return typeof rawErrorMessage === 'string' ? rawErrorMessage.toLowerCase() : ''
+    }
+    return ''
+  })()
 
   if (httpStatus === 404 && (message.includes('no endpoints found') || message.includes('no provider'))) {
     return { status: 503, code: 'no_compatible_provider' }
@@ -74,6 +90,9 @@ function classifyOpenRouterError(httpStatus: number, payload: OpenRouterPayload 
   }
   if (httpStatus === 429 || code === 429 || code === '429') {
     return { status: 429, code: 'rate_limited' }
+  }
+  if (providerErrorCode === 'invalid_json_schema' || rawMessage.includes('schema')) {
+    return { status: 400, code: 'schema_incompatible' }
   }
   if (message.includes('context') && (message.includes('too large') || message.includes('maximum context') || message.includes('exceed'))) {
     return { status: 413, code: 'context_too_large' }
@@ -93,6 +112,50 @@ class ServiceError extends Error {
   }
 }
 
+// Comprueba que un JSON Schema cumple las dos reglas que OpenAI/Azure exigen en
+// response_format.json_schema.strict=true: toda clave de 'properties' debe figurar en
+// 'required', y todo objeto debe declarar additionalProperties: false. Si no se cumplen,
+// el proveedor devuelve un 400 genérico ("invalid_json_schema") sin indicar el schema del
+// caller como causa; lo detectamos aquí para fallar rápido con un mensaje accionable.
+function findStrictSchemaIssues(schema: unknown, path = '$'): string[] {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return []
+  const obj = schema as Record<string, unknown>
+  const issues: string[] = []
+
+  if (obj.properties && typeof obj.properties === 'object' && !Array.isArray(obj.properties)) {
+    const properties = obj.properties as Record<string, unknown>
+    const propertyKeys = Object.keys(properties)
+    const required = Array.isArray(obj.required) ? obj.required : []
+    const missingRequired = propertyKeys.filter((key) => !required.includes(key))
+    if (missingRequired.length > 0) {
+      issues.push(`${path}: 'required' debe incluir todas las claves de 'properties' (modo estricto); faltan: ${missingRequired.join(', ')}`)
+    }
+    if (obj.additionalProperties !== false) {
+      issues.push(`${path}: debe declarar additionalProperties: false (modo estricto)`)
+    }
+    for (const key of propertyKeys) issues.push(...findStrictSchemaIssues(properties[key], `${path}.properties.${key}`))
+  }
+
+  if (Array.isArray(obj.items)) {
+    obj.items.forEach((item, index) => issues.push(...findStrictSchemaIssues(item, `${path}.items[${index}]`)))
+  } else if (obj.items) {
+    issues.push(...findStrictSchemaIssues(obj.items, `${path}.items`))
+  }
+  for (const combinator of ['anyOf', 'oneOf', 'allOf'] as const) {
+    const list = obj[combinator]
+    if (Array.isArray(list)) list.forEach((item, index) => issues.push(...findStrictSchemaIssues(item, `${path}.${combinator}[${index}]`)))
+  }
+  for (const container of ['$defs', 'definitions'] as const) {
+    const defs = obj[container]
+    if (defs && typeof defs === 'object' && !Array.isArray(defs)) {
+      for (const [name, def] of Object.entries(defs as Record<string, unknown>)) {
+        issues.push(...findStrictSchemaIssues(def, `${path}.${container}.${name}`))
+      }
+    }
+  }
+  return issues
+}
+
 function compileSchema(schema: unknown) {
   if (!(typeof schema === 'boolean' || (schema !== null && typeof schema === 'object' && !Array.isArray(schema)))) {
     throw new ServiceError(400, 'schema debe ser un JSON Schema (objeto o booleano)')
@@ -103,8 +166,13 @@ function compileSchema(schema: unknown) {
   try {
     const validate = ajv.compile(schema as AnySchema)
     if (validate.$async) throw new Error('Los validadores asíncronos de AJV no son compatibles')
+    const strictIssues = process.env.OPENROUTER_STRICT_SCHEMA_CHECK === 'false' ? [] : findStrictSchemaIssues(schema)
+    if (strictIssues.length > 0) {
+      throw new ServiceError(400, `El JSON Schema no es válido en modo estricto (OpenRouter response_format.json_schema.strict): ${strictIssues.join('; ')}`)
+    }
     return { ajv, validate }
   } catch (error) {
+    if (error instanceof ServiceError) throw error
     throw new ServiceError(400, `JSON Schema inválido: ${error instanceof Error ? error.message : String(error)}`)
   }
 }
