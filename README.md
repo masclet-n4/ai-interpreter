@@ -23,6 +23,7 @@ cp .env.example .env
 | `OPENROUTER_API_KEY` | Vacío | Credencial obligatoria para solicitar la interpretación. |
 | `OPENROUTER_MODEL` | `openai/gpt-5-nano` | Modelo solicitado a OpenRouter. |
 | `OPENROUTER_MAX_TOKENS` | `4096` | Límite de tokens de la respuesta. |
+| `OPENROUTER_REQUIRE_PARAMETERS` | `true` | Si es `true`, exige a OpenRouter que solo enrute a proveedores que soporten todos los parámetros pedidos (incluida la salida estructurada estricta); puede provocar `404 No endpoints found` si ningún proveedor del modelo los soporta. Poner `false` para permitir un routing menos restrictivo (la respuesta se sigue validando con AJV). |
 | `INTERPRETER_MAX_TEXT_BYTES` | `524288` | Tamaño máximo del texto descargado desde RustFS. |
 
 En el workspace, Compose configura `RUSTFS_ENDPOINT` para la red de contenedores. No uses `localhost` ahí si RustFS está en el host.

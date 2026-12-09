@@ -5,6 +5,7 @@ const originalFetch = globalThis.fetch
 const originalEnv = {
   OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY,
   OPENROUTER_MODEL: process.env.OPENROUTER_MODEL,
+  OPENROUTER_REQUIRE_PARAMETERS: process.env.OPENROUTER_REQUIRE_PARAMETERS,
   RUSTFS_ENDPOINT: process.env.RUSTFS_ENDPOINT,
   INTERPRETER_MAX_TEXT_BYTES: process.env.INTERPRETER_MAX_TEXT_BYTES,
 }
@@ -142,5 +143,45 @@ describe('interpreter API', () => {
       schema: { type: 'string' },
     }))
     expect(response.status).toBe(413)
+  })
+
+  it('classifies "no endpoints found" errors as a retryable 503 instead of a generic 502', async () => {
+    process.env.RUSTFS_ENDPOINT = 'http://rustfs.local:9000'
+    process.env.OPENROUTER_API_KEY = 'test-key'
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      if (String(input).startsWith('http://rustfs.local:9000/')) return new Response('document')
+      return Response.json(
+        { error: { message: 'No endpoints found that can handle the requested parameters.', code: 'no_endpoints' } },
+        { status: 404 },
+      )
+    }) as typeof fetch
+
+    const response = await handleRequest(post('/interpret', {
+      text_url: 'http://rustfs.local:9000/ocr-results/doc.txt?signature=private',
+      schema: { type: 'object' },
+    }))
+
+    expect(response.status).toBe(503)
+    expect((await response.json()).detail).toContain('no_compatible_provider')
+  })
+
+  it('allows disabling provider.require_parameters via env var', async () => {
+    process.env.RUSTFS_ENDPOINT = 'http://rustfs.local:9000'
+    process.env.OPENROUTER_API_KEY = 'test-key'
+    process.env.OPENROUTER_REQUIRE_PARAMETERS = 'false'
+    const requests: Array<{ body?: Record<string, unknown> }> = []
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      requests.push({ body })
+      if (String(input).startsWith('http://rustfs.local:9000/')) return new Response('document')
+      return Response.json({ choices: [{ finish_reason: 'stop', message: { content: '{}' } }] })
+    }) as typeof fetch
+
+    await handleRequest(post('/interpret', {
+      text_url: 'http://rustfs.local:9000/ocr-results/doc.txt?signature=private',
+      schema: { type: 'object' },
+    }))
+
+    expect(requests[1].body?.provider).toEqual({ require_parameters: false })
   })
 })
