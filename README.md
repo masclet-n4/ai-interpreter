@@ -43,7 +43,7 @@ El servicio escucha en <http://localhost:3002>. Para ejecutarlo sin modo watch, 
 
 - `GET /alive` — healthcheck.
 - `POST /validate-schema` — recibe `{ "schema": ... }` y comprueba el JSON Schema.
-- `POST /interpret` — recibe `{ "text_url": "...", "schema": ... }` y devuelve `{ "result": ... }`.
+- `POST /interpret` — recibe `{ "text_url": "...", "schema": ..., "system_prompt": "..." }` y devuelve `{ "result": ... }`. `system_prompt` es opcional (máx. 4.000 caracteres); si se omite, se usa el prompt de extracción por defecto.
 
 `text_url` debe tener el mismo origen que `RUSTFS_ENDPOINT`. Se aceptan schemas JSON compatibles con AJV y con el proveedor de OpenRouter.
 

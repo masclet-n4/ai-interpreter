@@ -134,6 +134,37 @@ describe('interpreter API', () => {
     })
   })
 
+  it('uses system_prompt when provided, the default extraction prompt otherwise', async () => {
+    process.env.RUSTFS_ENDPOINT = 'http://rustfs.local:9000'
+    process.env.OPENROUTER_API_KEY = 'test-key'
+    const systemContents: unknown[] = []
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.startsWith('http://rustfs.local:9000/')) return new Response('Nombre: Ada')
+      const body = JSON.parse(String(init?.body)) as { messages: Array<{ role: string; content: unknown }> }
+      systemContents.push(body.messages[0].content)
+      return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ name: 'Ada' }) } }] })
+    }) as typeof fetch
+
+    const schema = { type: 'object', properties: { name: { type: 'string' } }, required: ['name'], additionalProperties: false }
+    const textUrl = 'http://rustfs.local:9000/ocr-results/doc.txt?signature=private'
+
+    const withDefault = await handleRequest(post('/interpret', { text_url: textUrl, schema }))
+    expect(withDefault.status).toBe(200)
+    expect(String(systemContents[0])).toContain('Extrae los datos del documento')
+
+    const withCustom = await handleRequest(post('/interpret', { text_url: textUrl, schema, system_prompt: 'Genera un guion de podcast.' }))
+    expect(withCustom.status).toBe(200)
+    expect(systemContents[1]).toBe('Genera un guion de podcast.')
+
+    const invalidType = await handleRequest(post('/interpret', { text_url: textUrl, schema, system_prompt: 42 }))
+    expect(invalidType.status).toBe(400)
+
+    const tooLong = await handleRequest(post('/interpret', { text_url: textUrl, schema, system_prompt: 'x'.repeat(4001) }))
+    expect(tooLong.status).toBe(400)
+    expect(systemContents).toHaveLength(2)
+  })
+
   it('limits downloaded OCR text size', async () => {
     process.env.RUSTFS_ENDPOINT = 'http://rustfs.local:9000'
     process.env.OPENROUTER_API_KEY = 'test-key'
