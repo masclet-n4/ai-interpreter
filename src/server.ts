@@ -3,7 +3,13 @@ import Ajv, { type AnySchema } from 'ajv'
 import Ajv2020 from 'ajv/dist/2020.js'
 import addFormats from 'ajv-formats'
 
-const PORT = Number(process.env.PORT ?? 3002)
+// Entero de entorno: cadena vacía (típica de stacks con la variable sin rellenar) = default.
+function positiveIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim()
+  return raw ? Number(raw) : fallback
+}
+
+const PORT = positiveIntEnv('PORT', 3002)
 const MAX_REQUEST_BYTES = 1024 * 1024
 const DEFAULT_MAX_TEXT_BYTES = 512 * 1024
 // Tope propio para la entrada directa por body (text); la vía text_url
@@ -278,7 +284,7 @@ async function downloadText(url: URL, jobId?: string): Promise<string> {
   }
   if (!response.ok) throw new ServiceError(502, `RustFS respondió HTTP ${response.status}`)
 
-  const maxBytes = Number(process.env.INTERPRETER_MAX_TEXT_BYTES ?? DEFAULT_MAX_TEXT_BYTES)
+  const maxBytes = positiveIntEnv('INTERPRETER_MAX_TEXT_BYTES', DEFAULT_MAX_TEXT_BYTES)
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
     throw new ServiceError(500, 'INTERPRETER_MAX_TEXT_BYTES debe ser un entero positivo')
   }
@@ -297,7 +303,7 @@ function validateDirectText(value: unknown): string {
   if (typeof value !== 'string' || !value.trim()) {
     throw new ServiceError(400, 'text debe ser un string no vacío', undefined, 'invalid_text')
   }
-  const maxBytes = Number(process.env.INTERPRETER_MAX_DIRECT_TEXT_BYTES ?? DEFAULT_MAX_DIRECT_TEXT_BYTES)
+  const maxBytes = positiveIntEnv('INTERPRETER_MAX_DIRECT_TEXT_BYTES', DEFAULT_MAX_DIRECT_TEXT_BYTES)
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
     throw new ServiceError(500, 'INTERPRETER_MAX_DIRECT_TEXT_BYTES debe ser un entero positivo', undefined, 'config_invalid')
   }
@@ -345,7 +351,7 @@ async function requestStructuredOutput(
   const apiKey = process.env.OPENROUTER_API_KEY
   if (!apiKey) throw new ServiceError(503, 'OPENROUTER_API_KEY no está configurada', undefined, 'openrouter_not_configured')
 
-  const maxTokens = Number(process.env.OPENROUTER_MAX_TOKENS ?? 4096)
+  const maxTokens = positiveIntEnv('OPENROUTER_MAX_TOKENS', 4096)
   if (!Number.isSafeInteger(maxTokens) || maxTokens < 1) {
     throw new ServiceError(500, 'OPENROUTER_MAX_TOKENS debe ser un entero positivo')
   }
