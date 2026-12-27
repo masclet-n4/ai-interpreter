@@ -5,6 +5,7 @@ const originalFetch = globalThis.fetch
 const originalEnv = {
   OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY,
   OPENROUTER_MODEL: process.env.OPENROUTER_MODEL,
+  OPENROUTER_REASONING_EFFORT: process.env.OPENROUTER_REASONING_EFFORT,
   RUSTFS_ENDPOINT: process.env.RUSTFS_ENDPOINT,
   INTERPRETER_MAX_TEXT_BYTES: process.env.INTERPRETER_MAX_TEXT_BYTES,
 }
@@ -41,6 +42,7 @@ describe('interpreter API', () => {
     process.env.RUSTFS_ENDPOINT = 'http://rustfs.local:9000'
     process.env.OPENROUTER_API_KEY = 'test-key'
     process.env.OPENROUTER_MODEL = 'test/model'
+    process.env.OPENROUTER_REASONING_EFFORT = 'low'
     const requests: Array<{ url: string; body?: Record<string, unknown> }> = []
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
@@ -74,6 +76,7 @@ describe('interpreter API', () => {
     })
     expect(requests).toHaveLength(2)
     expect(requests[1].url).toBe('https://openrouter.ai/api/v1/chat/completions')
+    expect(requests[1].body?.reasoning).toEqual({ effort: 'low' })
     expect(requests[1].body?.provider).toEqual({ require_parameters: true })
     expect(requests[1].body?.usage).toEqual({ include: true })
   })
