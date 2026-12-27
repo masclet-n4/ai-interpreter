@@ -9,6 +9,7 @@ const originalEnv = {
   OPENROUTER_REQUIRE_PARAMETERS: process.env.OPENROUTER_REQUIRE_PARAMETERS,
   RUSTFS_ENDPOINT: process.env.RUSTFS_ENDPOINT,
   INTERPRETER_MAX_TEXT_BYTES: process.env.INTERPRETER_MAX_TEXT_BYTES,
+  INTERPRETER_MAX_DIRECT_TEXT_BYTES: process.env.INTERPRETER_MAX_DIRECT_TEXT_BYTES,
 }
 
 afterEach(() => {
@@ -171,6 +172,7 @@ describe('interpreter API', () => {
     expect(response.status).toBe(502)
     expect(await response.json()).toEqual({
       detail: 'OpenRouter no devolvió una respuesta completa',
+      code: 'incomplete_response',
       usage: { cost: 0.0025, prompt_tokens: 100, completion_tokens: 4096, total_tokens: 4196 },
     })
   })
@@ -289,5 +291,84 @@ describe('interpreter API', () => {
     }))
 
     expect(requests[1].body?.provider).toEqual({ require_parameters: false })
+  })
+
+  it('accepts text directly without downloading from RustFS', async () => {
+    process.env.OPENROUTER_API_KEY = 'test-key'
+    const requests: Array<{ url: string; body?: Record<string, unknown> }> = []
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push({ url: String(input), body: init?.body ? JSON.parse(init.body) as Record<string, unknown> : undefined })
+      return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ name: 'Ada' }) } }] })
+    }) as typeof fetch
+
+    const response = await handleRequest(post('/interpret', {
+      text: 'Nombre: Ada',
+      schema: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'], additionalProperties: false },
+    }))
+
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ result: { name: 'Ada' }, usage: { cost: null, prompt_tokens: null, completion_tokens: null, total_tokens: null } })
+    expect(requests).toHaveLength(1)
+    expect(requests[0].url).toBe('https://openrouter.ai/api/v1/chat/completions')
+  })
+
+  it('rejects ambiguous or oversized direct text before calling OpenRouter', async () => {
+    process.env.OPENROUTER_API_KEY = 'test-key'
+    process.env.INTERPRETER_MAX_DIRECT_TEXT_BYTES = '10'
+    let fetchCount = 0
+    globalThis.fetch = (async () => { fetchCount++; return new Response('x') }) as typeof fetch
+    const schema = { type: 'object', properties: { name: { type: 'string' } }, required: ['name'], additionalProperties: false }
+
+    const both = await handleRequest(post('/interpret', { text: 'hola', text_url: 'http://rustfs.local:9000/x', schema }))
+    expect(both.status).toBe(400)
+    expect((await both.json()).code).toBe('ambiguous_text_source')
+
+    const big = await handleRequest(post('/interpret', { text: 'x'.repeat(11), schema }))
+    expect(big.status).toBe(413)
+    expect((await big.json()).code).toBe('text_too_large')
+
+    const neither = await handleRequest(post('/interpret', { schema }))
+    expect(neither.status).toBe(400)
+    expect((await neither.json()).code).toBe('text_source_required')
+
+    expect(fetchCount).toBe(0)
+    delete process.env.INTERPRETER_MAX_DIRECT_TEXT_BYTES
+  })
+
+  it('validates 2020-12 schemas and strips the dialect URI before the provider call', async () => {
+    process.env.OPENROUTER_API_KEY = 'test-key'
+    const requests: Array<{ body?: Record<string, unknown> }> = []
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push({ body: init?.body ? JSON.parse(init.body) as Record<string, unknown> : undefined })
+      return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ name: 'Ada' }) } }] })
+    }) as typeof fetch
+    const schema = {
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      $id: 'example/guion',
+      type: 'object',
+      properties: { name: { type: 'string' } },
+      required: ['name'],
+      additionalProperties: false,
+    }
+
+    const validated = await handleRequest(post('/validate-schema', { schema }))
+    expect(validated.status).toBe(200)
+
+    const response = await handleRequest(post('/interpret', { text: 'Nombre: Ada', schema }))
+    expect(response.status).toBe(200)
+    const sent = (requests[0].body?.response_format as Record<string, any>).json_schema.schema
+    expect(sent.$schema).toBeUndefined()
+    expect(sent.$id).toBeUndefined()
+    expect(sent.properties).toEqual({ name: { type: 'string' } })
+  })
+
+  it('includes code alongside the unchanged detail in schema errors', async () => {
+    const response = await handleRequest(post('/validate-schema', {
+      schema: { type: 'object', properties: { name: { type: 'string' }, age: { type: 'number' } }, required: ['name'], additionalProperties: false },
+    }))
+    expect(response.status).toBe(400)
+    const body = await response.json()
+    expect(body.detail).toContain('faltan: age')
+    expect(body.code).toBe('invalid_schema')
   })
 })
