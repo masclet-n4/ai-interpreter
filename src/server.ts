@@ -16,7 +16,10 @@ type OpenRouterUsage = {
 }
 
 type OpenRouterPayload = {
-  error?: { message?: unknown }
+  id?: unknown
+  model?: unknown
+  provider?: unknown
+  error?: { message?: unknown; code?: unknown; metadata?: unknown; [key: string]: unknown }
   choices?: Array<{ finish_reason?: string; message?: { content?: unknown; refusal?: unknown } }>
   usage?: unknown
   [key: string]: unknown
@@ -42,10 +45,117 @@ function logStructured(level: 'info' | 'error', event: string, fields: Record<st
   console[level](JSON.stringify({ timestamp: new Date().toISOString(), level, event, ...fields }))
 }
 
+// Trunca valores no confiables (p.ej. error.metadata de un proveedor) antes de loguearlos,
+// para no inflar los logs ni filtrar datos binarios/inesperados.
+function sanitizeForLog(value: unknown, maxChars = 2000): unknown {
+  if (value === undefined) return undefined
+  let serialized: string
+  try {
+    serialized = JSON.stringify(value)
+  } catch {
+    serialized = String(value)
+  }
+  if (serialized === undefined) return undefined
+  return serialized.length > maxChars ? `${serialized.slice(0, maxChars)}...(truncated)` : JSON.parse(serialized)
+}
+
+type OpenRouterErrorClass = { status: number; code: string }
+
+// Clasifica errores de OpenRouter a partir del HTTP status y el mensaje/código del proveedor,
+// para no colapsar todos los fallos en un 502 genérico. Es heurístico: si no reconoce el caso,
+// cae en 'provider_error' (502).
+function classifyOpenRouterError(httpStatus: number, payload: OpenRouterPayload | null): OpenRouterErrorClass {
+  const message = typeof payload?.error?.message === 'string' ? payload.error.message.toLowerCase() : ''
+  const code = payload?.error?.code
+  const metadata = payload?.error?.metadata && typeof payload.error.metadata === 'object' && !Array.isArray(payload.error.metadata)
+    ? payload.error.metadata as Record<string, unknown>
+    : undefined
+  // El mensaje de nivel superior suele ser genérico ("Provider returned error"); el detalle real
+  // (p.ej. schema inválido para modo estricto) suele venir en error.metadata.provider_error_code/raw.
+  const providerErrorCode = typeof metadata?.provider_error_code === 'string' ? metadata.provider_error_code : ''
+  const rawMessage = (() => {
+    const raw = metadata?.raw
+    if (typeof raw === 'string') return raw.toLowerCase()
+    if (raw && typeof raw === 'object') {
+      const rawError = (raw as Record<string, unknown>).error
+      const rawErrorMessage = rawError && typeof rawError === 'object' ? (rawError as Record<string, unknown>).message : undefined
+      return typeof rawErrorMessage === 'string' ? rawErrorMessage.toLowerCase() : ''
+    }
+    return ''
+  })()
+
+  if (httpStatus === 404 && (message.includes('no endpoints found') || message.includes('no provider'))) {
+    return { status: 503, code: 'no_compatible_provider' }
+  }
+  if (httpStatus === 404 && message.includes('no longer available')) {
+    return { status: 503, code: 'model_unavailable' }
+  }
+  if (httpStatus === 429 || code === 429 || code === '429') {
+    return { status: 429, code: 'rate_limited' }
+  }
+  if (providerErrorCode === 'invalid_json_schema' || rawMessage.includes('schema')) {
+    return { status: 400, code: 'schema_incompatible' }
+  }
+  if (message.includes('context') && (message.includes('too large') || message.includes('maximum context') || message.includes('exceed'))) {
+    return { status: 413, code: 'context_too_large' }
+  }
+  if (httpStatus === 408 || message.includes('timeout') || message.includes('timed out')) {
+    return { status: 504, code: 'upstream_timeout' }
+  }
+  if (message.includes('schema')) {
+    return { status: 502, code: 'schema_incompatible' }
+  }
+  return { status: 502, code: 'provider_error' }
+}
+
 class ServiceError extends Error {
   constructor(readonly status: number, message: string, readonly usage?: OpenRouterUsage) {
     super(message)
   }
+}
+
+// Comprueba que un JSON Schema cumple las dos reglas que OpenAI/Azure exigen en
+// response_format.json_schema.strict=true: toda clave de 'properties' debe figurar en
+// 'required', y todo objeto debe declarar additionalProperties: false. Si no se cumplen,
+// el proveedor devuelve un 400 genérico ("invalid_json_schema") sin indicar el schema del
+// caller como causa; lo detectamos aquí para fallar rápido con un mensaje accionable.
+function findStrictSchemaIssues(schema: unknown, path = '$'): string[] {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return []
+  const obj = schema as Record<string, unknown>
+  const issues: string[] = []
+
+  if (obj.properties && typeof obj.properties === 'object' && !Array.isArray(obj.properties)) {
+    const properties = obj.properties as Record<string, unknown>
+    const propertyKeys = Object.keys(properties)
+    const required = Array.isArray(obj.required) ? obj.required : []
+    const missingRequired = propertyKeys.filter((key) => !required.includes(key))
+    if (missingRequired.length > 0) {
+      issues.push(`${path}: 'required' debe incluir todas las claves de 'properties' (modo estricto); faltan: ${missingRequired.join(', ')}`)
+    }
+    if (obj.additionalProperties !== false) {
+      issues.push(`${path}: debe declarar additionalProperties: false (modo estricto)`)
+    }
+    for (const key of propertyKeys) issues.push(...findStrictSchemaIssues(properties[key], `${path}.properties.${key}`))
+  }
+
+  if (Array.isArray(obj.items)) {
+    obj.items.forEach((item, index) => issues.push(...findStrictSchemaIssues(item, `${path}.items[${index}]`)))
+  } else if (obj.items) {
+    issues.push(...findStrictSchemaIssues(obj.items, `${path}.items`))
+  }
+  for (const combinator of ['anyOf', 'oneOf', 'allOf'] as const) {
+    const list = obj[combinator]
+    if (Array.isArray(list)) list.forEach((item, index) => issues.push(...findStrictSchemaIssues(item, `${path}.${combinator}[${index}]`)))
+  }
+  for (const container of ['$defs', 'definitions'] as const) {
+    const defs = obj[container]
+    if (defs && typeof defs === 'object' && !Array.isArray(defs)) {
+      for (const [name, def] of Object.entries(defs as Record<string, unknown>)) {
+        issues.push(...findStrictSchemaIssues(def, `${path}.${container}.${name}`))
+      }
+    }
+  }
+  return issues
 }
 
 function compileSchema(schema: unknown) {
@@ -58,8 +168,13 @@ function compileSchema(schema: unknown) {
   try {
     const validate = ajv.compile(schema as AnySchema)
     if (validate.$async) throw new Error('Los validadores asíncronos de AJV no son compatibles')
+    const strictIssues = process.env.OPENROUTER_STRICT_SCHEMA_CHECK === 'false' ? [] : findStrictSchemaIssues(schema)
+    if (strictIssues.length > 0) {
+      throw new ServiceError(400, `El JSON Schema no es válido en modo estricto (OpenRouter response_format.json_schema.strict): ${strictIssues.join('; ')}`)
+    }
     return { ajv, validate }
   } catch (error) {
+    if (error instanceof ServiceError) throw error
     throw new ServiceError(400, `JSON Schema inválido: ${error instanceof Error ? error.message : String(error)}`)
   }
 }
@@ -200,6 +315,7 @@ async function requestStructuredOutput(
   })
 
   const startedAt = performance.now()
+  const requireParameters = process.env.OPENROUTER_REQUIRE_PARAMETERS !== 'false'
   let response: Response
   try {
     response = await fetch(OPENROUTER_URL, {
@@ -215,7 +331,7 @@ async function requestStructuredOutput(
         ],
         max_tokens: maxTokens,
         usage: { include: true },
-        provider: { require_parameters: true },
+        provider: { require_parameters: requireParameters },
         response_format: {
           type: 'json_schema',
           json_schema: { name: 'document_interpretation', strict: true, schema },
@@ -227,29 +343,39 @@ async function requestStructuredOutput(
   }
 
   const payload = await response.json().catch(() => null) as OpenRouterPayload | null
-  if (payload) {
-    const choice = payload.choices?.[0]
-    logStructured('info', 'openrouter.response', {
-      job_id: jobId,
-      status: response.status,
-      response_id: payload.id,
-      model: payload.model,
-      provider: payload.provider,
-      usage: usageSummary(payload.usage),
-      finish_reason: choice?.finish_reason,
-      latency_ms: Math.round(performance.now() - startedAt),
-    })
-  }
+  const latencyMs = Math.round(performance.now() - startedAt)
+  const choice = payload?.choices?.[0]
   const usage = payload?.usage && typeof payload.usage === 'object' && !Array.isArray(payload.usage)
     ? usageSummary(payload.usage)
     : undefined
+  const classified = !response.ok ? classifyOpenRouterError(response.status, payload) : undefined
+
+  if (payload) {
+    logStructured(response.ok ? 'info' : 'error', response.ok ? 'openrouter.response' : 'openrouter.error', {
+      job_id: jobId,
+      http_status: response.status,
+      model_requested: model,
+      model_returned: payload.model,
+      provider: payload.provider,
+      response_id: payload.id,
+      usage,
+      finish_reason: choice?.finish_reason,
+      latency_ms: latencyMs,
+      ...(classified ? {
+        classified_code: classified.code,
+        error_message: typeof payload.error?.message === 'string' ? payload.error.message.slice(0, 500) : undefined,
+        error_code: payload.error?.code,
+        error_metadata: sanitizeForLog(payload.error?.metadata),
+      } : {}),
+    })
+  }
   if (!response.ok) {
     const message = typeof payload?.error?.message === 'string' ? payload.error.message.slice(0, 500) : `HTTP ${response.status}`
-    throw new ServiceError(502, `OpenRouter rechazó la solicitud: ${message}`, usage)
+    const { status, code } = classified ?? { status: 502, code: 'provider_error' }
+    throw new ServiceError(status, `OpenRouter rechazó la solicitud (${code}): ${message}`, usage)
   }
   if (!payload) throw new ServiceError(502, 'OpenRouter no devolvió una respuesta válida')
 
-  const choice = payload.choices?.[0]
   if (!choice?.message || choice.finish_reason === 'length') {
     throw new ServiceError(502, 'OpenRouter no devolvió una respuesta completa', usage)
   }
